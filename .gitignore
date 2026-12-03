@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Environment
+.env
+server/.env
+
+# Build & packaging outputs
+dist/
+*.zip
+
+# FFmpeg transcoding cache
+.transcode-cache/
+server/.transcode-cache/
+
+# OS & Editor junk
+.DS_Store
+Thumbs.db
+*.log

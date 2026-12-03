@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="VideoFetchTask" extends="Task">
+    <interface>
+        <field id="apiUrl" type="string" />
+        <field id="content" type="node" alwaysNotify="true" />
+        <field id="videoCount" type="integer" value="0" />
+        <field id="errorMessage" type="string" value="" alwaysNotify="true" />
+    </interface>
+
+    <script type="text/brightscript" uri="pkg:/components/VideoFetchTask.brs" />
+</component>

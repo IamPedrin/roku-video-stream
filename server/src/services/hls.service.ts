@@ -1,0 +1,331 @@
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import type { Response } from "express";
+import type { CatalogItem } from "../types/media.ts";
+import { AppError, BadRequestError, NotFoundError } from "../utils/errors.ts";
+
+type HlsJobStatus = "running" | "completed" | "failed";
+
+interface HlsJob {
+  id: string;
+  fingerprint: string;
+  outputDir: string;
+  playlistPath: string;
+  status: HlsJobStatus;
+  errorMessage: string | null;
+  process: ChildProcess | null;
+  lastAccessedAt: number;
+}
+
+export interface HlsServiceOptions {
+  cacheDir: string;
+  ffmpegBin?: string;
+  segmentDurationSec?: number;
+  playlistReadyTimeoutMs?: number;
+}
+
+const HLS_PLAYLIST_NAME = "index.m3u8";
+const HLS_SEGMENT_PATTERN = /^seg_\d{5}\.ts$/;
+const FINGERPRINT_FILE = ".fingerprint";
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function isValidHlsFileName(fileName: string): boolean {
+  return fileName === HLS_PLAYLIST_NAME || HLS_SEGMENT_PATTERN.test(fileName);
+}
+
+export function buildHlsFfmpegArgs(
+  inputFilePath: string,
+  outputDir: string,
+  segmentDurationSec = 4,
+): string[] {
+  const segmentPattern = path.join(outputDir, "seg_%05d.ts");
+  const playlistPath = path.join(outputDir, HLS_PLAYLIST_NAME);
+
+  return [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    inputFilePath,
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0",
+    "-c:v",
+    "copy",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "192k",
+    "-ac",
+    "2",
+    "-ar",
+    "48000",
+    "-f",
+    "hls",
+    "-hls_time",
+    String(segmentDurationSec),
+    "-hls_list_size",
+    "0",
+    "-hls_playlist_type",
+    "event",
+    "-hls_flags",
+    "independent_segments",
+    "-hls_segment_filename",
+    segmentPattern,
+    playlistPath,
+  ];
+}
+
+export class HlsService {
+  private readonly cacheDir: string;
+  private readonly ffmpegBin: string;
+  private readonly segmentDurationSec: number;
+  private readonly playlistReadyTimeoutMs: number;
+  private readonly jobs: Map<string, HlsJob>;
+
+  constructor(options: HlsServiceOptions) {
+    this.cacheDir = options.cacheDir;
+    this.ffmpegBin = options.ffmpegBin ?? "ffmpeg";
+    this.segmentDurationSec = options.segmentDurationSec ?? 4;
+    this.playlistReadyTimeoutMs = options.playlistReadyTimeoutMs ?? 15000;
+    this.jobs = new Map();
+  }
+
+  private getFingerprint(item: CatalogItem): string {
+    return `${item.sizeBytes}:${Math.trunc(item.mtimeMs)}`;
+  }
+
+  private async hasCompletedDiskCache(outputDir: string, fingerprint: string): Promise<boolean> {
+    try {
+      const savedFingerprint = (
+        await fsp.readFile(path.join(outputDir, FINGERPRINT_FILE), "utf-8")
+      ).trim();
+      if (savedFingerprint !== fingerprint) return false;
+
+      const playlist = await fsp.readFile(path.join(outputDir, HLS_PLAYLIST_NAME), "utf-8");
+      return playlist.includes("#EXT-X-ENDLIST");
+    } catch {
+      return false;
+    }
+  }
+
+  private async ensureJob(item: CatalogItem): Promise<HlsJob> {
+    const fingerprint = this.getFingerprint(item);
+    const existing = this.jobs.get(item.id);
+
+    if (existing && existing.fingerprint === fingerprint && existing.status !== "failed") {
+      existing.lastAccessedAt = Date.now();
+      return existing;
+    }
+
+    if (existing?.process && !existing.process.killed) {
+      existing.process.kill();
+    }
+
+    const outputDir = path.join(this.cacheDir, item.id);
+    const playlistPath = path.join(outputDir, HLS_PLAYLIST_NAME);
+
+    if (await this.hasCompletedDiskCache(outputDir, fingerprint)) {
+      const cachedJob: HlsJob = {
+        id: item.id,
+        fingerprint,
+        outputDir,
+        playlistPath,
+        status: "completed",
+        errorMessage: null,
+        process: null,
+        lastAccessedAt: Date.now(),
+      };
+      this.jobs.set(item.id, cachedJob);
+      return cachedJob;
+    }
+
+    await fsp.rm(outputDir, { recursive: true, force: true });
+    await fsp.mkdir(outputDir, { recursive: true });
+    await fsp.writeFile(path.join(outputDir, FINGERPRINT_FILE), fingerprint, "utf-8");
+
+    const args = buildHlsFfmpegArgs(item.filePath, outputDir, this.segmentDurationSec);
+    console.log(`[HlsService] Starting audio-only HLS transcode for "${item.relativePath}" (${item.id})`);
+
+    const child = spawn(this.ffmpegBin, args, {
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
+
+    const job: HlsJob = {
+      id: item.id,
+      fingerprint,
+      outputDir,
+      playlistPath,
+      status: "running",
+      errorMessage: null,
+      process: child,
+      lastAccessedAt: Date.now(),
+    };
+
+    let stderrBuffer = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrBuffer += chunk.toString("utf-8");
+    });
+
+    child.on("error", (err) => {
+      job.status = "failed";
+      job.errorMessage = `Failed to spawn ffmpeg: ${err.message}`;
+      job.process = null;
+      console.error(`[HlsService] Job ${item.id} spawn error:`, err.message);
+    });
+
+    child.on("close", (code, signal) => {
+      job.process = null;
+      if (job.status === "failed") return;
+
+      if (code === 0) {
+        job.status = "completed";
+        console.log(`[HlsService] Completed HLS transcode for ${item.id}`);
+      } else {
+        job.status = "failed";
+        const detail = stderrBuffer.trim() || `exit code ${code ?? "null"} (signal ${signal ?? "none"})`;
+        job.errorMessage = `FFmpeg transcode failed: ${detail}`;
+        console.error(`[HlsService] Job ${item.id} failed:`, detail);
+      }
+    });
+
+    this.jobs.set(item.id, job);
+    return job;
+  }
+
+  private async waitForPlaylist(job: HlsJob): Promise<string> {
+    const deadline = Date.now() + this.playlistReadyTimeoutMs;
+
+    while (Date.now() < deadline) {
+      if (job.status === "failed") {
+        throw new AppError(
+          job.errorMessage ?? "HLS transcoding failed",
+          500,
+          "HLS_TRANSCODE_ERROR",
+        );
+      }
+
+      try {
+        const content = await fsp.readFile(job.playlistPath, "utf-8");
+        if (content.includes(".ts") || content.includes("#EXT-X-ENDLIST")) {
+          return content;
+        }
+      } catch {
+        // Playlist file not written by ffmpeg yet
+      }
+
+      if (job.status === "completed") {
+        // Final check after completion
+        const content = await fsp.readFile(job.playlistPath, "utf-8").catch(() => "");
+        if (content.length > 0) {
+          return content;
+        }
+        throw new AppError("FFmpeg finished without producing an HLS playlist", 500, "HLS_EMPTY_PLAYLIST");
+      }
+
+      await sleep(100);
+    }
+
+    throw new AppError(
+      "Timed out waiting for FFmpeg to produce initial HLS segments",
+      504,
+      "HLS_TIMEOUT",
+    );
+  }
+
+  private async waitForSegment(job: HlsJob, segmentPath: string): Promise<number> {
+    const deadline = Date.now() + 10000;
+
+    while (Date.now() < deadline) {
+      const stat = await fsp.stat(segmentPath).catch(() => null);
+      if (stat && stat.isFile() && stat.size > 0) {
+        return stat.size;
+      }
+
+      if (job.status === "completed" || job.status === "failed") {
+        break;
+      }
+
+      await sleep(100);
+    }
+
+    throw new NotFoundError(`HLS segment not found: ${path.basename(segmentPath)}`);
+  }
+
+  async serveAsset(item: CatalogItem, fileName: string, res: Response): Promise<void> {
+    if (!isValidHlsFileName(fileName)) {
+      throw new BadRequestError(`Invalid HLS asset name: ${fileName}`);
+    }
+
+    const job = await this.ensureJob(item);
+
+    if (fileName === HLS_PLAYLIST_NAME) {
+      const playlistContent = await this.waitForPlaylist(job);
+      res.status(200);
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-cache");
+      res.send(playlistContent);
+      return;
+    }
+
+    const segmentPath = path.join(job.outputDir, fileName);
+    const segmentSize = await this.waitForSegment(job, segmentPath);
+
+    res.status(200);
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Content-Length", String(segmentSize));
+    res.setHeader("Cache-Control", "public, max-age=3600");
+
+    const readStream = fs.createReadStream(segmentPath);
+    const cleanup = () => {
+      if (!readStream.destroyed) {
+        readStream.destroy();
+      }
+    };
+
+    res.on("close", cleanup);
+    readStream.on("error", (err) => {
+      console.error(`[HlsService] Segment read error "${segmentPath}":`, err.message);
+      cleanup();
+      if (!res.headersSent) {
+        res.status(500).json({ error: "HLS_SEGMENT_ERROR", message: "Failed to read HLS segment" });
+      } else if (!res.destroyed) {
+        res.destroy(err);
+      }
+    });
+
+    readStream.pipe(res);
+  }
+
+  async shutdown(): Promise<void> {
+    const cleanups: Promise<void>[] = [];
+
+    for (const job of this.jobs.values()) {
+      if (job.process && !job.process.killed) {
+        try {
+          job.process.kill("SIGTERM");
+        } catch {
+          job.process.kill();
+        }
+        job.process = null;
+
+        // Clean up incomplete output directories so restarted server doesn't see half-written segments
+        if (job.status !== "completed") {
+          cleanups.push(fsp.rm(job.outputDir, { recursive: true, force: true }).catch(() => {}));
+        }
+      }
+    }
+
+    this.jobs.clear();
+    await Promise.all(cleanups);
+  }
+}

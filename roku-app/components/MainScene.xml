@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="MainScene" extends="Scene">
+    <script type="text/brightscript" uri="pkg:/source/config.brs" />
+    <script type="text/brightscript" uri="pkg:/components/MainScene.brs" />
+
+    <children>
+        <!-- Fundo escuro full HD (1920x1080) -->
+        <Rectangle
+            id="background"
+            width="1920"
+            height="1080"
+            color="0x0E1117FF" />
+
+        <!-- Cabecalho -->
+        <Rectangle
+            id="headerBg"
+            width="1920"
+            height="120"
+            color="0x161B22FF" />
+
+        <Label
+            id="headerTitle"
+            translation="[80, 24]"
+            width="920"
+            height="46"
+            text="Local Video Stream"
+            font="font:LargeBoldSystemFont"
+            color="0xF0F6FCFF" />
+
+        <Label
+            id="headerSubtitle"
+            translation="[80, 76]"
+            width="1120"
+            height="32"
+            text=""
+            font="font:SmallSystemFont"
+            color="0x8B949EFF" />
+
+        <Label
+            id="headerHint"
+            translation="[1220, 44]"
+            width="620"
+            height="36"
+            horizAlign="right"
+            text="OK: Assistir   |   *: Recarregar"
+            font="font:SmallSystemFont"
+            color="0x58A6FFFF" />
+
+        <!-- Banner de erro de reproducao (oculto por padrao) -->
+        <Rectangle
+            id="bannerBg"
+            translation="[80, 134]"
+            width="1760"
+            height="54"
+            color="0x5C1D24FF"
+            visible="false">
+            <Label
+                id="bannerLabel"
+                translation="[24, 12]"
+                width="1712"
+                height="32"
+                text=""
+                font="font:SmallBoldSystemFont"
+                color="0xFFD8D8FF" />
+        </Rectangle>
+
+        <!-- Feedback central de carregamento / erro de conexao -->
+        <Label
+            id="statusLabel"
+            translation="[160, 380]"
+            width="1600"
+            height="280"
+            horizAlign="center"
+            vertAlign="center"
+            wrap="true"
+            text="Carregando biblioteca..."
+            font="font:MediumSystemFont"
+            color="0xC9D1D9FF" />
+
+        <!-- Lista de videos -->
+        <LabelList
+            id="videoList"
+            translation="[80, 204]"
+            itemSize="[1760, 62]"
+            numRows="12"
+            itemSpacing="[0, 4]"
+            color="0xC9D1D9FF"
+            focusedColor="0x111111FF"
+            vertFocusAnimationStyle="floatingFocus"
+            visible="false" />
+
+        <!-- Rodape com metadados do item focado -->
+        <Rectangle
+            id="footerBg"
+            translation="[0, 1004]"
+            width="1920"
+            height="76"
+            color="0x161B22FF" />
+
+        <Label
+            id="footerLabel"
+            translation="[80, 1024]"
+            width="1760"
+            height="36"
+            text=""
+            font="font:SmallSystemFont"
+            color="0x8B949EFF" />
+
+        <!-- Player nativo em tela cheia (deve ficar por ultimo na arvore para sobrepor a UI) -->
+        <Video
+            id="videoPlayer"
+            width="1920"
+            height="1080"
+            translation="[0, 0]"
+            visible="false"
+            enableUI="true" />
+    </children>
+</component>
